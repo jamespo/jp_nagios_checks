@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Icinga/Nagios check: number of mails Postfix delivered to remote servers
+(postfix/smtp status=sent) in the last period, read from the mail log.
+
+Exit: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN.
+"""
+import argparse
+import collections
+import datetime
+import os
+import re
+import sys
+
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+LABELS = {OK: "OK", WARNING: "WARNING", CRITICAL: "CRITICAL", UNKNOWN: "UNKNOWN"}
+
+SENT_RE = re.compile(r"postfix/smtp\[\d+\]: ([0-9A-Za-z]+): to=.*status=sent")
+FROM_RE = re.compile(r"postfix/qmgr\[\d+\]: ([0-9A-Za-z]+): from=<([^>]*)>")
+
+
+def parse_period(text):
+    """'3600', '90s', '30m', '1h', '2d' -> seconds."""
+    m = re.fullmatch(r"(\d+)\s*([smhd]?)", text.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("invalid period %r (e.g. 30m, 1h, 3600)" % text)
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def parse_ts(line):
+    """RFC3339 timestamp at line start (rsyslog high-precision format)."""
+    try:
+        return datetime.datetime.fromisoformat(line.split(" ", 1)[0])
+    except ValueError:
+        return None
+
+
+def first_ts(path):
+    with open(path, "rt", errors="replace") as fh:
+        for line in fh:
+            ts = parse_ts(line)
+            if ts:
+                return ts
+    return None
+
+
+def scan(path, cutoff, sent, senders):
+    with open(path, "rt", errors="replace") as fh:
+        for line in fh:
+            if "postfix/" not in line:
+                continue
+            m = FROM_RE.search(line)
+            if m:
+                senders[m.group(1)] = m.group(2) or "<>"
+                continue
+            m = SENT_RE.search(line)
+            if m:
+                ts = parse_ts(line)
+                if ts and ts >= cutoff:
+                    sent.append(m.group(1))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("-p", "--period", type=parse_period, default=3600,
+                   help="look-back period: seconds or with s/m/h/d suffix (default 1h)")
+    p.add_argument("-w", "--warning", type=int, default=30, help="warning threshold (default 30)")
+    p.add_argument("-c", "--critical", type=int, default=100, help="critical threshold (default 100)")
+    p.add_argument("-l", "--log", default="/var/log/mail.log", help="mail log (default /var/log/mail.log)")
+    p.add_argument("-t", "--top", type=int, default=3, help="show top N senders (default 3, 0 = none)")
+    a = p.parse_args()
+
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cutoff = now - datetime.timedelta(seconds=a.period)
+        files = [a.log]
+        # If the current log starts after the cutoff, the period spans a rotation.
+        start = first_ts(a.log)
+        if (start is None or start > cutoff) and os.path.exists(a.log + ".1"):
+            files.insert(0, a.log + ".1")
+        sent, senders = [], {}
+        for f in files:
+            scan(f, cutoff, sent, senders)
+    except Exception as e:  # noqa: BLE001 - any failure is UNKNOWN to the monitor
+        print("SENT_MAIL UNKNOWN - %s" % e)
+        return UNKNOWN
+
+    n = len(sent)
+    state = CRITICAL if n >= a.critical else WARNING if n >= a.warning else OK
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")):
+        if a.period % size == 0:
+            period_txt = "%d%s" % (a.period // size, unit)
+            break
+    msg = "SENT_MAIL %s - %d mails sent in last %s" % (LABELS[state], n, period_txt)
+    if a.top and n:
+        top = collections.Counter(senders.get(q, "?") for q in sent).most_common(a.top)
+        msg += " (top: %s)" % ", ".join("%s=%d" % kv for kv in top)
+    print("%s | sent=%d;%d;%d;0" % (msg, n, a.warning, a.critical))
+    return state
+
+
+if __name__ == "__main__":
+    sys.exit(main())
